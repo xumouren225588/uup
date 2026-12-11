@@ -1,0 +1,1 @@
+curl -L "https://www.huorong.cn/product/downloadHr60.php?pro=hr60&plat=x86UrlAll" -o sysdiag.exe
