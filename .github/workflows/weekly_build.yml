@@ -1,0 +1,208 @@
+name: Build Windows ISO
+
+on:
+  schedule:
+    - cron: '0 0 * * 2'
+  workflow_dispatch:
+
+env:
+  LANG_CODE: "zh-cn"
+  ARCH: "x64"
+
+jobs:
+  build-windows-iso:
+    name: ${{ matrix.windows-target }} / ${{ matrix.edition }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        windows-target:
+          - windows-10
+          - windows-11old
+          - windows-11
+          - windows-11new
+          - windows-11beta
+          - windows-11dev
+          - windows-1126h1
+          - windows-1126h2
+          - windows-1126h2beta
+          - windows-dev
+          - windows-canary
+        edition:
+          - home
+          - pro
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Chocolatey
+        shell: pwsh
+        run: |
+          if (Test-Path "$env:ALLUSERSPROFILE\chocolatey\choco.exe") {
+            Write-Output "Choco is already installed"
+          } else {
+            [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072
+            Invoke-Expression ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))
+          }
+
+      - name: Install Windows ADK
+        shell: pwsh
+        run: choco install windows-adk-all -y
+
+      - name: Build ISO via uup-dump script
+        shell: pwsh
+        run: |
+          .\uup-dump-get-windows-iso.ps1 `
+            -windowsTargetName "${{ matrix.windows-target }}" `
+            -destinationDirectory "output" `
+            -architecture "$env:ARCH" `
+            -edition "${{ matrix.edition }}" `
+            -lang "$env:LANG_CODE"
+
+      - name: Find and mount generated ISO
+        shell: pwsh
+        run: |
+          $isoFile = Get-ChildItem -Path "output" -Filter "*.iso" -Recurse | Select-Object -First 1
+          if (-not $isoFile) { throw "No generated ISO found in output directory." }
+          Write-Output "Found ISO: $($isoFile.FullName)"
+          $mounted = Mount-DiskImage -ImagePath $isoFile.FullName -PassThru
+          $volume = $mounted | Get-Volume
+          $driveLetter = $volume.DriveLetter
+          $mountPath = "${driveLetter}:\"
+          Write-Output "Mounted at: $mountPath"
+          echo "ISO_PATH=$($isoFile.FullName)" >> $env:GITHUB_ENV
+          echo "MOUNT_PATH=$mountPath" >> $env:GITHUB_ENV
+
+      - name: Run init.cmd for each project under $OEM$/$1/soft
+        shell: pwsh
+        run: |
+          $repoRoot = $env:GITHUB_WORKSPACE
+          $softDir = Join-Path $repoRoot '$OEM$\$1\soft'
+          if (-not (Test-Path $softDir)) { throw "Directory not found: $softDir" }
+          $projects = Get-ChildItem -Path $softDir -Directory | Sort-Object Name
+          if ($projects.Count -eq 0) { throw "No project folders found under $softDir" }
+          foreach ($proj in $projects) {
+            Write-Output "==> Running init.cmd in: $($proj.Name)"
+            Push-Location $proj.FullName
+            try {
+              if (Test-Path "init.cmd") {
+                & cmd /c init.cmd
+                if ($LASTEXITCODE -ne 0) { throw "init.cmd failed in project '$($proj.Name)' with exit code $LASTEXITCODE" }
+              } else {
+                Write-Output "    [WARN] init.cmd not found, skipping."
+              }
+            } finally {
+              Pop-Location
+            }
+          }
+          Write-Output "All init.cmd scripts completed. Current dir: $(Get-Location)"
+
+      - name: Run downdrv.cmd under $WinPEDriver$
+        shell: pwsh
+        run: |
+          $winPEDir = Join-Path $env:GITHUB_WORKSPACE '$WinPEDriver$'
+          if (-not (Test-Path $winPEDir)) { throw "Directory not found: $winPEDir" }
+          Push-Location $winPEDir
+          try {
+            Write-Output "==> Running downdrv.cmd in $WinPEDriver$"
+            & cmd /c downdrv.cmd
+            if ($LASTEXITCODE -ne 0) { throw "downdrv.cmd failed with exit code $LASTEXITCODE" }
+          } finally {
+            Pop-Location
+          }
+          Write-Output "Returned to: $(Get-Location)"
+
+      - name: Prepare staging directory
+        shell: pwsh
+        run: |
+          $repoRoot = $env:GITHUB_WORKSPACE
+          $staging = Join-Path $repoRoot "staging"
+          New-Item -ItemType Directory -Force $staging | Out-Null
+
+          # Copy $OEM$ from repo root
+          $oemSrc = Join-Path $repoRoot '$OEM$'
+          if (Test-Path $oemSrc) {
+            Write-Output "Copying $OEM$ to staging..."
+            Copy-Item -Path $oemSrc -Destination $staging -Recurse -Force
+          }
+
+          # Copy $WinPEDriver$ from repo root
+          $wpeSrc = Join-Path $repoRoot '$WinPEDriver$'
+          if (Test-Path $wpeSrc) {
+            Write-Output "Copying $WinPEDriver$ to staging..."
+            Copy-Item -Path $wpeSrc -Destination $staging -Recurse -Force
+          }
+
+          # Copy autounattend.xml from repo root
+          $auSrc = Join-Path $repoRoot 'autounattend.xml'
+          if (Test-Path $auSrc) {
+            Write-Output "Copying autounattend.xml to staging..."
+            Copy-Item -Path $auSrc -Destination $staging -Force
+          }
+
+          # Copy all files from mounted ISO to staging
+          Write-Output "Copying mounted ISO contents to staging..."
+          $mountSrc = Join-Path $env:MOUNT_PATH '*'
+          Copy-Item -Path $mountSrc -Destination $staging -Recurse -Force
+
+          echo "STAGING_DIR=$staging" >> $env:GITHUB_ENV
+
+      - name: Dismount ISO
+        shell: pwsh
+        run: |
+          if ($env:ISO_PATH) {
+            Write-Output "Dismounting: $env:ISO_PATH"
+            Dismount-DiskImage -ImagePath $env:ISO_PATH | Out-Null
+          }
+
+      - name: Create bootable ISO with oscdimg
+        shell: pwsh
+        run: |
+          $adkTools = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Assessment and Deployment Kit\Deployment Tools" -Directory | Where-Object { $_.Name -match 'amd64|x86' } | Select-Object -First 1
+          $oscdimg = Join-Path $adkTools.FullName "Oscdimg\oscdimg.exe"
+          if (-not (Test-Path $oscdimg)) { throw "oscdimg not found at: $oscdimg" }
+          Write-Output "Using oscdimg: $oscdimg"
+
+          $etfBoot = Join-Path $env:STAGING_DIR 'boot\etfsboot.com'
+          $efiBoot = Join-Path $env:STAGING_DIR 'efi\microsoft\boot\efisys.bin'
+
+          if (-not (Test-Path $etfBoot)) { throw "etfsboot.com not found in staging: $etfBoot" }
+          if (-not (Test-Path $efiBoot)) { throw "efisys.bin not found in staging: $efiBoot" }
+
+          $outputName = "${{ matrix.windows-target }}_${{ matrix.edition }}_zh-cn.iso"
+          $outputDir = Join-Path $env:GITHUB_WORKSPACE "final"
+          New-Item -ItemType Directory -Force $outputDir | Out-Null
+          $outputPath = Join-Path $outputDir $outputName
+
+          $bootData = '2#p0,e,b"' + $etfBoot + '"#pEF,e,b"' + $efiBoot + '"'
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = $oscdimg
+          $psi.Arguments = '-m -o -u2 -udfver102 -bootdata:' + $bootData + ' "' + $env:STAGING_DIR + '" "' + $outputPath + '"'
+          $psi.UseShellExecute = $false
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $proc = [System.Diagnostics.Process]::Start($psi)
+          $stdout = $proc.StandardOutput.ReadToEnd()
+          $stderr = $proc.StandardError.ReadToEnd()
+          $proc.WaitForExit()
+          Write-Output $stdout
+          if ($stderr) { Write-Output $stderr }
+          if ($proc.ExitCode -ne 0) { throw "oscdimg failed with exit code $proc.ExitCode" }
+
+          Write-Output "ISO created: $outputPath"
+          echo "FINAL_ISO=$outputPath" >> $env:GITHUB_ENV
+
+      - name: Upload final ISO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.windows-target }}-${{ matrix.edition }}-zh-cn-iso
+          path: ${{ env.FINAL_ISO }}
+          if-no-files-found: error
+
+      - name: Upload staging directory artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.windows-target }}-${{ matrix.edition }}-zh-cn-staging
+          path: ${{ env.STAGING_DIR }}
+          if-no-files-found: error
+          compression-level: 6
