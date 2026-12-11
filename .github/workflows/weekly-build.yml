@@ -47,7 +47,7 @@ jobs:
 
       - name: Install Windows ADK
         shell: pwsh
-        run: choco install windows-adk-all -y
+        run: choco install windows-adk -y
 
       - name: Build ISO via uup-dump script
         shell: pwsh
