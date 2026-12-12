@@ -18,7 +18,6 @@ jobs:
       matrix:
         windows-target:
           - windows-10
-          - windows-11old
           - windows-11
           - windows-11new
           - windows-11beta
@@ -29,7 +28,6 @@ jobs:
           - windows-dev
           - windows-canary
         edition:
-          - home
           - pro
     steps:
       - name: Checkout repository
