@@ -22,7 +22,6 @@ jobs:
           - windows-11new
           - windows-11beta
           - windows-11dev
-          - windows-1126h1
           - windows-1126h2
           - windows-1126h2beta
           - windows-dev
